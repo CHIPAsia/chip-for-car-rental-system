@@ -192,37 +192,133 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
     }
 
     /**
-      * Stripe does not use API callback process
-      * @return array(
-      *   'authorized' => false, // Bool
-      *   'order_code' => '', // return '' if no order were processed
-      *   'transaction_id' => 0, // '0' if no transactions were processed
-      *   'currency_code' => '',  // Leave blank if no transactions were processed
-      *   'currency_symbol' => '',  // Leave blank if no transactions were processed
-      *   'amount' => 0.00,  // Leave blank if no transactions were processed
-      *   'errors' => array(), // Array
-      *   'debug_messages' => array(),  // Array
-      *   'trusted_output_html' => '', // String, leave blank if no data needs to be returned
-      * );
-      */
+     * Fetch and cache the account public key used to verify X-Signature.
+     *
+     * @return string|null PEM public key, or null when it cannot be fetched.
+     */
+    private function get_webhook_public_key() {
+      $cache_key = 'chip_car_rental_public_key_' . md5( $this->privateKey );
+      $cached = get_option( $cache_key );
+
+      if ( is_string( $cached ) && strpos( $cached, 'BEGIN PUBLIC KEY' ) !== false ) {
+        return $cached;
+      }
+
+      $process = curl_init( 'https://gate.chip-in.asia/api/v1/public_key/' );
+      curl_setopt( $process, CURLOPT_HEADER, 0 );
+      curl_setopt( $process, CURLOPT_HTTPHEADER, array( "Authorization: Bearer " . $this->privateKey ) );
+      curl_setopt( $process, CURLOPT_TIMEOUT, 30 );
+      curl_setopt( $process, CURLOPT_RETURNTRANSFER, 1 );
+      curl_setopt( $process, CURLOPT_SSL_VERIFYPEER, true );
+      curl_setopt( $process, CURLOPT_SSL_VERIFYHOST, 2 );
+
+      $return = curl_exec( $process );
+      curl_close( $process );
+
+      if ( !is_string( $return ) || $return === '' ) {
+        return null;
+      }
+
+      $result = json_decode( $return, true );
+
+      // Error objects come back as {"errors": {...}}.
+      if ( is_array( $result ) ) {
+        return null;
+      }
+
+      if ( is_string( $result ) ) {
+        $public_key = str_replace( '\n', "\n", trim( $result, "\"" ) );
+      } else {
+        $public_key = trim( $return );
+      }
+
+      if ( strpos( $public_key, 'BEGIN PUBLIC KEY' ) === false ) {
+        return null;
+      }
+
+      update_option( $cache_key, $public_key );
+
+      return $public_key;
+    }
+
+    /**
+     * Verify an X-Signature header (RSA PKCS#1 v1.5, SHA-256, base64) against the body.
+     *
+     * @return bool
+     */
+    private function verify_signature( $content, $signature, $public_key ) {
+      if ( !is_string( $public_key ) || $public_key === '' || !is_string( $signature ) || $signature === '' ) {
+        return false;
+      }
+
+      $decoded_signature = base64_decode( $signature, true );
+
+      if ( $decoded_signature === false ) {
+        return false;
+      }
+
+      return openssl_verify( (string) $content, $decoded_signature, $public_key, 'sha256WithRSAEncryption' ) === 1;
+    }
+
+    /**
+     * Stripe does not use API callback process
+     * @return array(
+     *   'authorized' => false, // Bool
+     *   'order_code' => '', // return '' if no order were processed
+     *   'transaction_id' => 0, // '0' if no transactions were processed
+     *   'currency_code' => '',  // Leave blank if no transactions were processed
+     *   'currency_symbol' => '',  // Leave blank if no transactions were processed
+     *   'amount' => 0.00,  // Leave blank if no transactions were processed
+     *   'errors' => array(), // Array
+     *   'debug_messages' => array(),  // Array
+     *   'trusted_output_html' => '', // String, leave blank if no data needs to be returned
+     * );
+     */
     public function processCallback() {
+      $paramOrderCode = '';
+
       if ( isset($_SERVER['HTTP_X_SIGNATURE']) ) {
         $content = file_get_contents( 'php://input' );
-        $payment_unverified = json_decode( $content, true );
-        $purchase_id = $payment_unverified['id'];
+        $signature = trim( (string) $_SERVER['HTTP_X_SIGNATURE'] );
+        $public_key = $this->get_webhook_public_key();
+
+        // The X-Signature header authenticates the webhook body. An invalid or
+        // unverifiable signature must never be trusted to identify a purchase.
+        if ( !$this->verify_signature( $content, $signature, $public_key ) ) {
+          status_header( 403 );
+          exit( 'Invalid signature' );
+        }
+
+        $payment_payload = json_decode( $content, true );
+
+        if ( !is_array( $payment_payload ) || empty( $payment_payload['id'] ) || empty( $payment_payload['reference'] ) ) {
+          status_header( 400 );
+          exit( 'Invalid payload' );
+        }
+
+        $purchase_id = sanitize_text_field( $payment_payload['id'] );
+        $paramOrderCode = sanitize_text_field( $payment_payload['reference'] );
       } elseif ( isset($_GET['chip_redirect']) AND isset($_GET['paramOrderCode']) ) {
         global $wpdb;
+
+        $paramOrderCode = sanitize_text_field( wp_unslash( $_GET['paramOrderCode'] ) );
 
         $chip_table = new ChipPaymentsTable($this->conf, $this->lang, $this->settings, get_current_blog_id());
         $chip_table_name = $chip_table->getTableName();
 
-        $wpdb_row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $chip_table_name WHERE purchase_reference = %s", $_GET['paramOrderCode'] ) );
-        $purchase_id = $wpdb_row->purchase_slug;
+        $wpdb_row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $chip_table_name WHERE purchase_reference = %s", $paramOrderCode ) );
+
+        if ( empty( $wpdb_row ) || empty( $wpdb_row->purchase_slug ) ) {
+          status_header( 404 );
+          exit( 'Unknown purchase' );
+        }
+
+        $purchase_id = sanitize_text_field( $wpdb_row->purchase_slug );
       } else {
         exit('Unexpected return');
       }
 
-      $process = curl_init( 'https://gate.chip-in.asia/api/v1/purchases/' . $purchase_id . '/' );
+      $process = curl_init( 'https://gate.chip-in.asia/api/v1/purchases/' . rawurlencode( $purchase_id ) . '/' );
 
       $secret_key = $this->privateKey;
 
@@ -230,19 +326,29 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
       curl_setopt($process, CURLOPT_HTTPHEADER, array("Authorization: Bearer $secret_key" ));
       curl_setopt($process, CURLOPT_TIMEOUT, 30);
       curl_setopt($process, CURLOPT_RETURNTRANSFER, 1);
+      curl_setopt($process, CURLOPT_SSL_VERIFYPEER, true);
+      curl_setopt($process, CURLOPT_SSL_VERIFYHOST, 2);
 
       $return = curl_exec($process);
       curl_close($process);
 
       $payment = json_decode($return, true);
 
-      $paramOrderCode = $payment['reference'];
+      if ( !is_array( $payment ) || empty( $payment['id'] ) || empty( $payment['reference'] ) ) {
+        status_header( 502 );
+        exit( 'Invalid purchase response' );
+      }
+
+      // The purchase fetched from the gateway must belong to the order this
+      // callback was sent for, and must be the purchase we recorded for it.
+      if ( (string) $payment['id'] !== (string) $purchase_id || (string) $payment['reference'] !== (string) $paramOrderCode ) {
+        status_header( 400 );
+        exit( 'Purchase does not match order' );
+      }
 
       $objOrdersObserver = new \FleetManagement\Models\Order\OrdersObserver($this->conf, $this->lang, $this->settings);
       $objInvoicesObserver = new \FleetManagement\Models\Invoice\InvoicesObserver($this->conf, $this->lang, $this->settings);
       $objOrderNotificationsObserver = new \FleetManagement\Models\Order\OrderNotificationsObserver($this->conf, $this->lang, $this->settings);
-
-      $paramOrderCode = sanitize_text_field($_GET['paramOrderCode']);
 
       $orderId = $objOrdersObserver->getIdByCode($paramOrderCode);
 
