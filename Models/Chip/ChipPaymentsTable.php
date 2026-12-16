@@ -31,6 +31,8 @@ final class ChipPaymentsTable extends AbstractTable implements TableInterface
           `id` BIGINT unsigned AUTO_INCREMENT PRIMARY KEY,
           `purchase_slug` varchar(50) NOT NULL,
           `purchase_reference` varchar(50) NOT NULL,
+          `purchase_amount` bigint(20) NULL DEFAULT NULL,
+          `purchase_currency` varchar(10) NULL DEFAULT NULL,
           `blog_id` int(11) unsigned NOT NULL DEFAULT '0',
           KEY `purchase_slug` (`purchase_slug`),
           KEY `purchase_reference` (`purchase_reference`),
@@ -40,6 +42,33 @@ final class ChipPaymentsTable extends AbstractTable implements TableInterface
         $created = $this->executeQuery($sqlQuery);
 
         return $created;
+    }
+
+    /**
+     * Add the expected amount/currency columns to an existing table.
+     *
+     * @return bool true when both columns are present after the call.
+     */
+    public function add_amount_columns()
+    {
+        $validTablePrefix = esc_sql(sanitize_text_field($this->tablePrefix)); // for sql queries only
+        $validTableName = esc_sql(sanitize_text_field($this->tableName)); // for sql queries only
+        $validTable = "`{$validTablePrefix}{$validTableName}`";
+        $wpdb = $this->conf->getInternalWPDB();
+
+        $columns = $wpdb->get_col( "SHOW COLUMNS FROM {$validTable}" );
+
+        if ( ! in_array( 'purchase_amount', $columns, true ) ) {
+            $this->executeQuery( "ALTER TABLE {$validTable} ADD COLUMN `purchase_amount` bigint(20) NULL DEFAULT NULL" );
+        }
+
+        if ( ! in_array( 'purchase_currency', $columns, true ) ) {
+            $this->executeQuery( "ALTER TABLE {$validTable} ADD COLUMN `purchase_currency` varchar(10) NULL DEFAULT NULL" );
+        }
+
+        $columns = $wpdb->get_col( "SHOW COLUMNS FROM {$validTable}" );
+
+        return in_array( 'purchase_amount', $columns, true ) && in_array( 'purchase_currency', $columns, true );
     }
 
     /**
