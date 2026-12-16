@@ -9,6 +9,7 @@ require_once( 'FleetManagementPaymentInterface.php' );
 if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
   class ChipToFleetManagementTranspiler implements \FleetManagementPaymentInterface {
     const PAYMENT_METHOD                = true;
+    const CHIP_CAR_RENTAL_VERSION       = '1.0.0';
     protected $conf                     = null;
     protected $lang                     = null;
     protected $settings                 = array();

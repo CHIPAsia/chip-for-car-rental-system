@@ -23,6 +23,10 @@ This is not a plugin since the [Car Rental System](https://codecanyon.net/item/c
 
 - Set Payment Method Name, Payment Method Class, Payment Method Description, Brand ID as Public Key, Secret Key as Private Key, Is Online Payment tick, Enabled tick.
 
+## Version
+
+Current version: **1.0.0** — defined as `CHIP_CAR_RENTAL_VERSION` in `Libraries/ChipToFleetManagementTranspiler.php`. See [CHANGELOG.md](CHANGELOG.md) for release history.
+
 <img src="./assets/001-screenshot.png" alt="drawing" width="900"/>
 
 - You will see the payment method list after setting the payment method.
