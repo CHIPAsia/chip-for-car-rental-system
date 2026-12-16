@@ -5,6 +5,7 @@
 ### Added
 - First versioned release of the Car Rental System (FleetManagement) integration.
 - Version constant `CHIP_CAR_RENTAL_VERSION` in `Libraries/ChipToFleetManagementTranspiler.php`.
+- Purchase creation now sends `creator_agent` (`CarRentalSystem: v1.0.0`) so gateway purchase records carry the integration name and version.
 
 ### Security
 - Verify the `X-Signature` header of webhook callbacks against the account public key, retrying once with a freshly fetched key.

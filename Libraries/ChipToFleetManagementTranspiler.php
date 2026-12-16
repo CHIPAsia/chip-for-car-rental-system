@@ -145,6 +145,7 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
           'timezone' => 'Asia/Kuala_Lumpur',
         ],
         'brand_id' => $this->publicKey,
+        'creator_agent' => 'CarRentalSystem: v' . self::CHIP_CAR_RENTAL_VERSION,
         'reference' => substr( $paramOrderCode, 0, 128 ),
         'success_callback' => $notifyURL,
         'success_redirect' => $notifyURL . '&chip_redirect=true',
