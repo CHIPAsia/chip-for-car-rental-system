@@ -9,7 +9,7 @@ require_once( 'FleetManagementPaymentInterface.php' );
 if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
   class ChipToFleetManagementTranspiler implements \FleetManagementPaymentInterface {
     const PAYMENT_METHOD                = true;
-    const CHIP_CAR_RENTAL_VERSION       = '1.0.0';
+    const CHIP_CAR_RENTAL_VERSION       = '1.1.0';
     protected $conf                     = null;
     protected $lang                     = null;
     protected $settings                 = array();
@@ -26,7 +26,6 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
     protected $currencySymbol           = 'RM';
     // Testing (true) or regular domain (false)
     protected $useSandbox               = false;
-    protected $checkCertificate         = false;
     protected $companyName              = '';
     protected $companyPhone             = '';
     protected $companyEmail             = '';
@@ -54,13 +53,12 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
       $this->paymentMethodId = isset($paramPaymentMethodDetails['payment_method_id']) ? abs(intval($paramPaymentMethodDetails['payment_method_id'])) : 0;
       $this->paymentMethodCode = isset($paramPaymentMethodDetails['payment_method_code']) ? sanitize_text_field($paramPaymentMethodDetails['payment_method_code']) : "";
       $this->businessEmail = isset($paramPaymentMethodDetails['payment_method_email']) ? sanitize_email($paramPaymentMethodDetails['payment_method_email']) : "";
-      $this->payInCurrencyRate = isset($paramPaymentMethodDetails['pay_in_currency_rate']) ? floatval($paramPaymentMethodDetails['private_key']) : 1.000;
+      $this->payInCurrencyRate = isset($paramPaymentMethodDetails['pay_in_currency_rate']) ? floatval($paramPaymentMethodDetails['pay_in_currency_rate']) : 1.000;
       $fallback_currency = !empty($paramSettings['conf_currency_code']) ? sanitize_text_field($paramSettings['conf_currency_code']) : 'MYR';
       $this->payInCurrencyCode = !empty($paramPaymentMethodDetails['pay_in_currency_code']) ? sanitize_text_field($paramPaymentMethodDetails['pay_in_currency_code']) : $fallback_currency;
       $this->payInCurrencyCode = strtoupper($this->payInCurrencyCode);
       $this->payInCurrencySymbol = !empty($paramPaymentMethodDetails['pay_in_currency_symbol']) ? sanitize_text_field($paramPaymentMethodDetails['pay_in_currency_symbol']) : '';
       $this->useSandbox = !empty($paramPaymentMethodDetails['sandbox_mode']) ? true : false;
-      $this->checkCertificate = !empty($paramPaymentMethodDetails['check_certificate']) ? true : false;
       $this->publicKey = !empty($paramPaymentMethodDetails['public_key']) ? sanitize_text_field($paramPaymentMethodDetails['public_key']) : '';
       $this->privateKey = !empty($paramPaymentMethodDetails['private_key']) ? sanitize_text_field($paramPaymentMethodDetails['private_key']) : '';
 
@@ -119,6 +117,7 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
     public function getProcessingPage($paramOrderCode, $paramTotalPayNow = '0.00') {
 
       $validPositiveTotalPayNow = $paramTotalPayNow > 0 ? floatval($paramTotalPayNow) : 0.00;
+      $purchase_amount = (int) round( $validPositiveTotalPayNow * 100 );
       $secret_key = $this->privateKey;
 
       // if ( !$paramTotalPayNow > 0 ) {
@@ -129,16 +128,19 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
       $notifyURL .= '&ext_action=payment-callback&payment_method_id='.$this->paymentMethodId;
       $notifyURL .= '&paramOrderCode=' . $paramOrderCode;
 
+      $customer_email = isset( $_POST['customer_email'] ) ? sanitize_email( wp_unslash( $_POST['customer_email'] ) ) : '';
+      $customer_first_name = isset( $_POST['customer_first_name'] ) ? sanitize_text_field( wp_unslash( $_POST['customer_first_name'] ) ) : '';
+
       $params = [
         'client' => [
-          'email' => $_POST['customer_email'],
-          'full_name' => substr( $_POST['customer_first_name'], 0, 128),
+          'email' => $customer_email,
+          'full_name' => substr( $customer_first_name, 0, 128),
         ],
         'purchase' => [
           'products' => [
             [
               'name' => substr($this->conf->getExtName(), 0, 256),
-              'price' => round($validPositiveTotalPayNow * 100),
+              'price' => $purchase_amount,
             ]
           ],
           'currency' => $this->payInCurrencyCode,
@@ -153,29 +155,24 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         'failure_redirect' => $notifyURL . '&chip_redirect=true',
       ];
 
-      $process = curl_init( 'https://gate.chip-in.asia/api/v1/purchases/' );
-      curl_setopt($process, CURLOPT_HEADER , 0);
-      curl_setopt($process, CURLOPT_HTTPHEADER, array('Content-Type: application/json' , "Authorization: Bearer $secret_key" ));
-      curl_setopt($process, CURLOPT_TIMEOUT, 30);
-      curl_setopt($process, CURLOPT_RETURNTRANSFER, 1);
-      curl_setopt($process, CURLOPT_POSTFIELDS, json_encode($params) ); 
+      list( $return, $curl_errno, $http_status ) = $this->gateway_request(
+        'https://gate.chip-in.asia/api/v1/purchases/',
+        array('Content-Type: application/json' , "Authorization: Bearer $secret_key" ),
+        json_encode($params)
+      );
 
-      $return = curl_exec($process);
-      curl_close($process);
-
-      $chip_purchase = json_decode($return, true);
+      $chip_purchase = json_decode( (string) $return, true );
 
       $output = '<h2>CHIP purchase creation failed</h2>';
       $errors = [];
 
-      if (is_array($chip_purchase) AND isset($chip_purchase['checkout_url'])) {
+      if ( $curl_errno === 0 && $http_status >= 200 && $http_status < 300 && is_array($chip_purchase) AND isset($chip_purchase['checkout_url'])) {
         $chip_table = new ChipPaymentsTable($this->conf, $this->lang, $this->settings, get_current_blog_id());
         $chip_table_name = $chip_table->getTableName();
         
         
         global $wpdb;
 
-        $purchase_amount = (int) round( $validPositiveTotalPayNow * 100 );
         $purchase_currency = $this->payInCurrencyCode;
 
         $inserted = $wpdb->query( 
@@ -198,10 +195,17 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
           $errors = array( 'Failed to record purchase' );
           $chip_purchase = array();
         } else {
-          $output = '<script type="text/javascript">window.location.replace("'.$chip_purchase['checkout_url'].'");</script>';
+          $checkout_url = esc_url_raw( $chip_purchase['checkout_url'], array( 'https' ) );
+          if ( $checkout_url === '' ) {
+            error_log( 'CHIP car rental: invalid checkout URL returned for reference ' . json_encode( array( 'reference' => $chip_purchase['reference'] ) ) );
+            $errors = array( 'Invalid checkout URL' );
+            $chip_purchase = array();
+          } else {
+            $output = '<script type="text/javascript">window.location.replace(' . wp_json_encode( $checkout_url ) . ');</script>';
+          }
         }
       } else {
-        $errors = $chip_purchase;
+        $errors = is_array( $chip_purchase ) ? $chip_purchase : array( 'Payment gateway request failed' );
         $chip_purchase = array();
       }
 
@@ -214,6 +218,36 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         'debug_messages' => $chip_purchase,
         'trusted_output_html' => $output,
       );
+    }
+
+    /**
+     * Perform an authenticated CHIP API request with TLS verification and transport checks.
+     *
+     * @return array{0: string|false, 1: int, 2: int} response body, curl errno, HTTP status
+     */
+    private function gateway_request( $url, $headers, $postfields = null ) {
+      $process = curl_init( $url );
+      curl_setopt( $process, CURLOPT_HEADER, 0 );
+      curl_setopt( $process, CURLOPT_HTTPHEADER, $headers );
+      curl_setopt( $process, CURLOPT_TIMEOUT, 30 );
+      curl_setopt( $process, CURLOPT_RETURNTRANSFER, 1 );
+      curl_setopt( $process, CURLOPT_SSL_VERIFYPEER, true );
+      curl_setopt( $process, CURLOPT_SSL_VERIFYHOST, 2 );
+
+      if ( $postfields !== null ) {
+        curl_setopt( $process, CURLOPT_POSTFIELDS, $postfields );
+      }
+
+      $return = curl_exec( $process );
+      $curl_errno = curl_errno( $process );
+      $http_status = (int) curl_getinfo( $process, CURLINFO_HTTP_CODE );
+      curl_close( $process );
+
+      if ( $curl_errno !== 0 ) {
+        error_log( 'CHIP gateway request failed: curl errno ' . $curl_errno );
+      }
+
+      return array( $return, $curl_errno, $http_status );
     }
 
     /**
@@ -232,18 +266,12 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         }
       }
 
-      $process = curl_init( 'https://gate.chip-in.asia/api/v1/public_key/' );
-      curl_setopt( $process, CURLOPT_HEADER, 0 );
-      curl_setopt( $process, CURLOPT_HTTPHEADER, array( "Authorization: Bearer " . $this->privateKey ) );
-      curl_setopt( $process, CURLOPT_TIMEOUT, 30 );
-      curl_setopt( $process, CURLOPT_RETURNTRANSFER, 1 );
-      curl_setopt( $process, CURLOPT_SSL_VERIFYPEER, true );
-      curl_setopt( $process, CURLOPT_SSL_VERIFYHOST, 2 );
+      list( $return, $curl_errno, $http_status ) = $this->gateway_request(
+        'https://gate.chip-in.asia/api/v1/public_key/',
+        array( "Authorization: Bearer " . $this->privateKey )
+      );
 
-      $return = curl_exec( $process );
-      curl_close( $process );
-
-      if ( !is_string( $return ) || $return === '' ) {
+      if ( $curl_errno !== 0 || $http_status < 200 || $http_status >= 300 || !is_string( $return ) || $return === '' ) {
         return null;
       }
 
@@ -264,7 +292,20 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         return null;
       }
 
-      update_option( $cache_key, $public_key );
+      update_option( $cache_key, $public_key, false );
+
+      // The option name embeds md5(private key); remove orphaned keys after a credential rotation.
+      global $wpdb;
+      $orphan_options = $wpdb->get_col(
+        $wpdb->prepare(
+          "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name <> %s",
+          $wpdb->esc_like( 'chip_car_rental_public_key_' ) . '%',
+          $cache_key
+        )
+      );
+      foreach ( (array) $orphan_options as $orphan_option ) {
+        delete_option( $orphan_option );
+      }
 
       return $public_key;
     }
@@ -313,10 +354,33 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
     }
 
     /**
-     * Stripe does not use API callback process
+     * Acquire a MySQL advisory lock for an order callback; returns the lock name or '' on failure.
+     *
+     * @return string
+     */
+    private function acquire_callback_lock( $key ) {
+      global $wpdb;
+      $lock_name = 'chip_car_rental_' . md5( (string) $key );
+      $acquired = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 10)', $lock_name ) );
+
+      return (string) $acquired === '1' ? $lock_name : '';
+    }
+
+    private function release_callback_lock( $lock_name ) {
+      global $wpdb;
+      if ( $lock_name !== '' ) {
+        $wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock_name ) );
+      }
+    }
+
+    /**
+     * Process the gateway callback: verify X-Signature, bind and validate the purchase,
+     * then confirm the order (for paid purchases) under a short per-order lock.
+     *
      * @return array(
      *   'authorized' => false, // Bool
      *   'order_code' => '', // return '' if no order were processed
+     *   'action' => '', // 'PAYMENT_COMPLETED' when paid
      *   'transaction_id' => 0, // '0' if no transactions were processed
      *   'currency_code' => '',  // Leave blank if no transactions were processed
      *   'currency_symbol' => '',  // Leave blank if no transactions were processed
@@ -324,7 +388,7 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
      *   'errors' => array(), // Array
      *   'debug_messages' => array(),  // Array
      *   'trusted_output_html' => '', // String, leave blank if no data needs to be returned
-     * );
+     * )
      */
     public function processCallback() {
       $paramOrderCode = '';
@@ -336,11 +400,21 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         $signature = trim( (string) $_SERVER['HTTP_X_SIGNATURE'] );
         $public_key = $this->get_webhook_public_key();
 
+        if ( !is_string( $public_key ) || $public_key === '' ) {
+          $public_key = $this->get_webhook_public_key( true );
+          if ( !is_string( $public_key ) || $public_key === '' ) {
+            $this->reject_callback( 503, 'public key unavailable', array(), $is_webhook );
+          }
+        }
+
         // The X-Signature header authenticates the webhook body. An invalid or
         // unverifiable signature must never be trusted to identify a purchase.
         // Retry once with a freshly fetched key so a rotated key is picked up.
         if ( !$this->verify_signature( $content, $signature, $public_key ) ) {
           $public_key = $this->get_webhook_public_key( true );
+          if ( !is_string( $public_key ) || $public_key === '' ) {
+            $this->reject_callback( 503, 'public key unavailable', array(), $is_webhook );
+          }
 
           if ( !$this->verify_signature( $content, $signature, $public_key ) ) {
             $this->reject_callback( 403, 'invalid signature', array(), $is_webhook );
@@ -361,7 +435,7 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         $chip_table = new ChipPaymentsTable($this->conf, $this->lang, $this->settings, get_current_blog_id());
         $chip_table_name = $chip_table->getTableName();
 
-        $wpdb_row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $chip_table_name WHERE purchase_reference = %s", $paramOrderCode ) );
+        $wpdb_row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $chip_table_name WHERE purchase_reference = %s ORDER BY id DESC LIMIT 1", $paramOrderCode ) );
 
         if ( empty( $wpdb_row ) || empty( $wpdb_row->purchase_slug ) ) {
           $this->reject_callback( 404, 'unknown purchase', array( 'reference' => $paramOrderCode ), $is_webhook );
@@ -372,21 +446,18 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         exit('Unexpected return');
       }
 
-      $process = curl_init( 'https://gate.chip-in.asia/api/v1/purchases/' . rawurlencode( $purchase_id ) . '/' );
-
       $secret_key = $this->privateKey;
 
-      curl_setopt($process, CURLOPT_HEADER , 0);
-      curl_setopt($process, CURLOPT_HTTPHEADER, array("Authorization: Bearer $secret_key" ));
-      curl_setopt($process, CURLOPT_TIMEOUT, 30);
-      curl_setopt($process, CURLOPT_RETURNTRANSFER, 1);
-      curl_setopt($process, CURLOPT_SSL_VERIFYPEER, true);
-      curl_setopt($process, CURLOPT_SSL_VERIFYHOST, 2);
+      list( $return, $curl_errno, $http_status ) = $this->gateway_request(
+        'https://gate.chip-in.asia/api/v1/purchases/' . rawurlencode( $purchase_id ) . '/',
+        array( "Authorization: Bearer $secret_key" )
+      );
 
-      $return = curl_exec($process);
-      curl_close($process);
+      if ( $curl_errno !== 0 || $http_status < 200 || $http_status >= 300 ) {
+        $this->reject_callback( 502, 'purchase request failed', array( 'purchase_id' => $purchase_id, 'http_status' => $http_status ), $is_webhook );
+      }
 
-      $payment = json_decode($return, true);
+      $payment = json_decode( (string) $return, true );
 
       if ( !is_array( $payment ) || empty( $payment['id'] ) || empty( $payment['reference'] ) ) {
         $this->reject_callback( 502, 'invalid purchase response', array( 'purchase_id' => $purchase_id ), $is_webhook );
@@ -426,7 +497,14 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
       if ( $isPaid ) {
         $expected_amount = isset( $stored_purchase->purchase_amount ) ? (int) $stored_purchase->purchase_amount : null;
         $expected_currency = isset( $stored_purchase->purchase_currency ) ? strtoupper( (string) $stored_purchase->purchase_currency ) : '';
-        $paid_amount = isset( $payment['payment']['amount'] ) ? (int) $payment['payment']['amount'] : null;
+        $paid_amount_raw = isset( $payment['payment']['amount'] ) ? $payment['payment']['amount'] : null;
+        if ( is_int( $paid_amount_raw ) ) {
+          $paid_amount = $paid_amount_raw;
+        } elseif ( is_string( $paid_amount_raw ) && ctype_digit( $paid_amount_raw ) ) {
+          $paid_amount = (int) $paid_amount_raw;
+        } else {
+          $paid_amount = null;
+        }
         $paid_currency = isset( $payment['payment']['currency'] ) ? strtoupper( (string) $payment['payment']['currency'] ) : '';
 
         // Confirm only when the gateway reports the exact amount and currency
@@ -458,6 +536,14 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         $this->reject_callback( 404, 'unknown order', array( 'reference' => $paramOrderCode ), $is_webhook );
       }
 
+      $lock_name = '';
+      if ( $isPaid ) {
+        $lock_name = $this->acquire_callback_lock( $orderId );
+        if ( $lock_name === '' ) {
+          $this->reject_callback( 503, 'callback lock unavailable', array( 'reference' => $paramOrderCode ), $is_webhook );
+        }
+      }
+
       $objOrder = new \FleetManagement\Models\Order\Order($this->conf, $this->lang, $this->settings, $orderId);
       $overallInvoiceId = $objInvoicesObserver->getIdByParams('OVERALL', $orderId, -1);
       $objOverallInvoice = new \FleetManagement\Models\Invoice\Invoice($this->conf, $this->lang, $this->settings, $overallInvoiceId);
@@ -485,7 +571,7 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
           $transactionDateI18n = date_i18n(get_option('date_format'), time() + get_option('gmt_offset') * 3600, true);
           $transactionTimeI18n = date_i18n(get_option('time_format'), time() + get_option('gmt_offset') * 3600, true);
           $transactionType = $this->lang->getText('LANG_TRANSACTION_TYPE_PAYMENT_TEXT');
-          $transactionAmount = sanitize_text_field($this->payInCurrencyCode) . ' ' . floatval($paramTransactionAmount);
+          $transactionAmount = sanitize_text_field( $paid_currency !== '' ? $paid_currency : $this->payInCurrencyCode ) . ' ' . floatval($paramTransactionAmount);
   
           $paymentHTML_ToAppend = '<!-- EXTERNAL TRANSACTION DETAILS -->
           <br /><br />
@@ -548,7 +634,7 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         );
       }
 
-      return array(
+      $result = array(
         'authorized' => $isPaid,
         'order_code' => $paramOrderCode,
         'action' => $isPaid ? $action : '',
@@ -560,6 +646,12 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         'debug_messages' => $payment,
         'trusted_output_html' => header('location:' . $url),
       );
+
+      if ( $lock_name !== '' ) {
+        $this->release_callback_lock( $lock_name );
+      }
+
+      return $result;
     }
   }
 }
