@@ -192,37 +192,162 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
     }
 
     /**
-      * Stripe does not use API callback process
-      * @return array(
-      *   'authorized' => false, // Bool
-      *   'order_code' => '', // return '' if no order were processed
-      *   'transaction_id' => 0, // '0' if no transactions were processed
-      *   'currency_code' => '',  // Leave blank if no transactions were processed
-      *   'currency_symbol' => '',  // Leave blank if no transactions were processed
-      *   'amount' => 0.00,  // Leave blank if no transactions were processed
-      *   'errors' => array(), // Array
-      *   'debug_messages' => array(),  // Array
-      *   'trusted_output_html' => '', // String, leave blank if no data needs to be returned
-      * );
-      */
+     * Fetch and cache the account public key used to verify X-Signature.
+     *
+     * @return string|null PEM public key, or null when it cannot be fetched.
+     */
+    private function get_webhook_public_key( $force_refresh = false ) {
+      $cache_key = 'chip_car_rental_public_key_' . md5( $this->privateKey );
+
+      if ( ! $force_refresh ) {
+        $cached = get_option( $cache_key );
+
+        if ( is_string( $cached ) && strpos( $cached, 'BEGIN PUBLIC KEY' ) !== false ) {
+          return $cached;
+        }
+      }
+
+      $process = curl_init( 'https://gate.chip-in.asia/api/v1/public_key/' );
+      curl_setopt( $process, CURLOPT_HEADER, 0 );
+      curl_setopt( $process, CURLOPT_HTTPHEADER, array( "Authorization: Bearer " . $this->privateKey ) );
+      curl_setopt( $process, CURLOPT_TIMEOUT, 30 );
+      curl_setopt( $process, CURLOPT_RETURNTRANSFER, 1 );
+      curl_setopt( $process, CURLOPT_SSL_VERIFYPEER, true );
+      curl_setopt( $process, CURLOPT_SSL_VERIFYHOST, 2 );
+
+      $return = curl_exec( $process );
+      curl_close( $process );
+
+      if ( !is_string( $return ) || $return === '' ) {
+        return null;
+      }
+
+      $result = json_decode( $return, true );
+
+      // Error objects come back as {"errors": {...}}.
+      if ( is_array( $result ) ) {
+        return null;
+      }
+
+      if ( is_string( $result ) ) {
+        $public_key = str_replace( '\n', "\n", trim( $result, "\"" ) );
+      } else {
+        $public_key = trim( $return );
+      }
+
+      if ( strpos( $public_key, 'BEGIN PUBLIC KEY' ) === false ) {
+        return null;
+      }
+
+      update_option( $cache_key, $public_key );
+
+      return $public_key;
+    }
+
+    /**
+     * Verify an X-Signature header (RSA PKCS#1 v1.5, SHA-256, base64) against the body.
+     *
+     * @return bool
+     */
+    private function verify_signature( $content, $signature, $public_key ) {
+      if ( !is_string( $public_key ) || $public_key === '' || !is_string( $signature ) || $signature === '' ) {
+        return false;
+      }
+
+      $decoded_signature = base64_decode( $signature, true );
+
+      if ( $decoded_signature === false ) {
+        return false;
+      }
+
+      return openssl_verify( (string) $content, $decoded_signature, $public_key, 'sha256WithRSAEncryption' ) === 1;
+    }
+
+    /**
+     * Log and answer a rejected callback.
+     *
+     * Webhook callers get a plain 4xx so the gateway can retry; browser returns
+     * get a readable error page instead of an empty 400.
+     *
+     * @return void
+     */
+    private function reject_callback( $status, $reason, $context, $is_webhook ) {
+      $context['reason'] = $reason;
+      error_log( 'CHIP callback rejected: ' . json_encode( $context ) );
+
+      if ( $is_webhook ) {
+        status_header( $status );
+        exit( 'Callback rejected' );
+      }
+
+      wp_die(
+        esc_html( 'We could not verify this payment. Please contact us with your reservation reference.' ),
+        '',
+        array( 'response' => $status )
+      );
+    }
+
+    /**
+     * Stripe does not use API callback process
+     * @return array(
+     *   'authorized' => false, // Bool
+     *   'order_code' => '', // return '' if no order were processed
+     *   'transaction_id' => 0, // '0' if no transactions were processed
+     *   'currency_code' => '',  // Leave blank if no transactions were processed
+     *   'currency_symbol' => '',  // Leave blank if no transactions were processed
+     *   'amount' => 0.00,  // Leave blank if no transactions were processed
+     *   'errors' => array(), // Array
+     *   'debug_messages' => array(),  // Array
+     *   'trusted_output_html' => '', // String, leave blank if no data needs to be returned
+     * );
+     */
     public function processCallback() {
-      if ( isset($_SERVER['HTTP_X_SIGNATURE']) ) {
+      $paramOrderCode = '';
+      $is_webhook = isset( $_SERVER['HTTP_X_SIGNATURE'] );
+      global $wpdb;
+
+      if ( $is_webhook ) {
         $content = file_get_contents( 'php://input' );
-        $payment_unverified = json_decode( $content, true );
-        $purchase_id = $payment_unverified['id'];
+        $signature = trim( (string) $_SERVER['HTTP_X_SIGNATURE'] );
+        $public_key = $this->get_webhook_public_key();
+
+        // The X-Signature header authenticates the webhook body. An invalid or
+        // unverifiable signature must never be trusted to identify a purchase.
+        // Retry once with a freshly fetched key so a rotated key is picked up.
+        if ( !$this->verify_signature( $content, $signature, $public_key ) ) {
+          $public_key = $this->get_webhook_public_key( true );
+
+          if ( !$this->verify_signature( $content, $signature, $public_key ) ) {
+            $this->reject_callback( 403, 'invalid signature', array(), $is_webhook );
+          }
+        }
+
+        $payment_payload = json_decode( $content, true );
+
+        if ( !is_array( $payment_payload ) || empty( $payment_payload['id'] ) || empty( $payment_payload['reference'] ) ) {
+          $this->reject_callback( 400, 'invalid payload', array(), $is_webhook );
+        }
+
+        $purchase_id = sanitize_text_field( $payment_payload['id'] );
+        $paramOrderCode = sanitize_text_field( $payment_payload['reference'] );
       } elseif ( isset($_GET['chip_redirect']) AND isset($_GET['paramOrderCode']) ) {
-        global $wpdb;
+        $paramOrderCode = sanitize_text_field( wp_unslash( $_GET['paramOrderCode'] ) );
 
         $chip_table = new ChipPaymentsTable($this->conf, $this->lang, $this->settings, get_current_blog_id());
         $chip_table_name = $chip_table->getTableName();
 
-        $wpdb_row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $chip_table_name WHERE purchase_reference = %s", $_GET['paramOrderCode'] ) );
-        $purchase_id = $wpdb_row->purchase_slug;
+        $wpdb_row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $chip_table_name WHERE purchase_reference = %s", $paramOrderCode ) );
+
+        if ( empty( $wpdb_row ) || empty( $wpdb_row->purchase_slug ) ) {
+          $this->reject_callback( 404, 'unknown purchase', array( 'reference' => $paramOrderCode ), $is_webhook );
+        }
+
+        $purchase_id = sanitize_text_field( $wpdb_row->purchase_slug );
       } else {
         exit('Unexpected return');
       }
 
-      $process = curl_init( 'https://gate.chip-in.asia/api/v1/purchases/' . $purchase_id . '/' );
+      $process = curl_init( 'https://gate.chip-in.asia/api/v1/purchases/' . rawurlencode( $purchase_id ) . '/' );
 
       $secret_key = $this->privateKey;
 
@@ -230,21 +355,56 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
       curl_setopt($process, CURLOPT_HTTPHEADER, array("Authorization: Bearer $secret_key" ));
       curl_setopt($process, CURLOPT_TIMEOUT, 30);
       curl_setopt($process, CURLOPT_RETURNTRANSFER, 1);
+      curl_setopt($process, CURLOPT_SSL_VERIFYPEER, true);
+      curl_setopt($process, CURLOPT_SSL_VERIFYHOST, 2);
 
       $return = curl_exec($process);
       curl_close($process);
 
       $payment = json_decode($return, true);
 
-      $paramOrderCode = $payment['reference'];
+      if ( !is_array( $payment ) || empty( $payment['id'] ) || empty( $payment['reference'] ) ) {
+        $this->reject_callback( 502, 'invalid purchase response', array( 'purchase_id' => $purchase_id ), $is_webhook );
+      }
+
+      // The purchase fetched from the gateway must belong to the order this
+      // callback was sent for, and must be the purchase we recorded for it.
+      if ( (string) $payment['id'] !== (string) $purchase_id || (string) $payment['reference'] !== (string) $paramOrderCode ) {
+        $this->reject_callback(
+          400,
+          'purchase does not match order',
+          array( 'purchase_id' => $purchase_id, 'reference' => $paramOrderCode, 'payment_reference' => $payment['reference'] ),
+          $is_webhook
+        );
+      }
+
+      // The purchase must belong to this payment method's brand. A purchase
+      // from another brand in the same account must not settle this order.
+      $payload_brand = isset( $payment['brand_id'] ) && is_scalar( $payment['brand_id'] ) ? strtolower( (string) $payment['brand_id'] ) : '';
+      $own_brand = strtolower( (string) $this->publicKey );
+
+      if ( $payload_brand === '' || $own_brand === '' || $payload_brand !== $own_brand ) {
+        $this->reject_callback( 400, 'brand mismatch', array( 'purchase_id' => $purchase_id, 'reference' => $paramOrderCode ), $is_webhook );
+      }
+
+      // The purchase id must be a row this site recorded for the same order.
+      $chip_table = new ChipPaymentsTable($this->conf, $this->lang, $this->settings, get_current_blog_id());
+      $chip_table_name = $chip_table->getTableName();
+      $stored_purchase = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM $chip_table_name WHERE purchase_slug = %s", $payment['id'] ) );
+
+      if ( empty( $stored_purchase ) || (string) $stored_purchase->purchase_reference !== (string) $payment['reference'] ) {
+        $this->reject_callback( 400, 'purchase not recorded for order', array( 'purchase_id' => $payment['id'], 'reference' => $paramOrderCode ), $is_webhook );
+      }
 
       $objOrdersObserver = new \FleetManagement\Models\Order\OrdersObserver($this->conf, $this->lang, $this->settings);
       $objInvoicesObserver = new \FleetManagement\Models\Invoice\InvoicesObserver($this->conf, $this->lang, $this->settings);
       $objOrderNotificationsObserver = new \FleetManagement\Models\Order\OrderNotificationsObserver($this->conf, $this->lang, $this->settings);
 
-      $paramOrderCode = sanitize_text_field($_GET['paramOrderCode']);
-
       $orderId = $objOrdersObserver->getIdByCode($paramOrderCode);
+
+      if ( empty( $orderId ) ) {
+        $this->reject_callback( 404, 'unknown order', array( 'reference' => $paramOrderCode ), $is_webhook );
+      }
 
       $objOrder = new \FleetManagement\Models\Order\Order($this->conf, $this->lang, $this->settings, $orderId);
       $overallInvoiceId = $objInvoicesObserver->getIdByParams('OVERALL', $orderId, -1);
