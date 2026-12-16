@@ -54,7 +54,9 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
       $this->paymentMethodCode = isset($paramPaymentMethodDetails['payment_method_code']) ? sanitize_text_field($paramPaymentMethodDetails['payment_method_code']) : "";
       $this->businessEmail = isset($paramPaymentMethodDetails['payment_method_email']) ? sanitize_email($paramPaymentMethodDetails['payment_method_email']) : "";
       $this->payInCurrencyRate = isset($paramPaymentMethodDetails['pay_in_currency_rate']) ? floatval($paramPaymentMethodDetails['private_key']) : 1.000;
-      $this->payInCurrencyCode = !empty($paramPaymentMethodDetails['pay_in_currency_code']) ? sanitize_text_field($paramPaymentMethodDetails['pay_in_currency_code']) : '';
+      $fallback_currency = !empty($paramSettings['conf_currency_code']) ? sanitize_text_field($paramSettings['conf_currency_code']) : 'MYR';
+      $this->payInCurrencyCode = !empty($paramPaymentMethodDetails['pay_in_currency_code']) ? sanitize_text_field($paramPaymentMethodDetails['pay_in_currency_code']) : $fallback_currency;
+      $this->payInCurrencyCode = strtoupper($this->payInCurrencyCode);
       $this->payInCurrencySymbol = !empty($paramPaymentMethodDetails['pay_in_currency_symbol']) ? sanitize_text_field($paramPaymentMethodDetails['pay_in_currency_symbol']) : '';
       $this->useSandbox = !empty($paramPaymentMethodDetails['sandbox_mode']) ? true : false;
       $this->checkCertificate = !empty($paramPaymentMethodDetails['check_certificate']) ? true : false;
@@ -79,6 +81,16 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         $chip_table = new ChipPaymentsTable($this->conf, $this->lang, $this->settings, get_current_blog_id());
         $chip_table->create();
         update_option('chip_car_rental_table', 'set');
+      }
+
+      if ( get_option( 'chip_car_rental_table_version' ) !== '2' ) {
+        $chip_table = new ChipPaymentsTable($this->conf, $this->lang, $this->settings, get_current_blog_id());
+
+        if ( $chip_table->add_amount_columns() ) {
+          update_option('chip_car_rental_table_version', '2');
+        } else {
+          error_log( 'CHIP car rental: failed to add purchase amount columns to chip_payments' );
+        }
       }
     }
         
@@ -155,26 +167,37 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
       $errors = [];
 
       if (is_array($chip_purchase) AND isset($chip_purchase['checkout_url'])) {
-        $output = '<script type="text/javascript">window.location.replace("'.$chip_purchase['checkout_url'].'");</script>';
-
         $chip_table = new ChipPaymentsTable($this->conf, $this->lang, $this->settings, get_current_blog_id());
         $chip_table_name = $chip_table->getTableName();
         
         
         global $wpdb;
 
-        $wpdb->query( 
+        $purchase_amount = (int) round( $validPositiveTotalPayNow * 100 );
+        $purchase_currency = $this->payInCurrencyCode;
+
+        $inserted = $wpdb->query( 
           $wpdb->prepare( 
             "INSERT INTO $chip_table_name (
-              purchase_slug, purchase_reference
+              purchase_slug, purchase_reference, purchase_amount, purchase_currency
             ) values
             (
-              '%s', '%s'
+              %s, %s, %d, %s
             )",
             $chip_purchase['id'],
-            $chip_purchase['reference']
+            $chip_purchase['reference'],
+            $purchase_amount,
+            $purchase_currency
           )
         );
+
+        if ( !$inserted ) {
+          error_log( 'CHIP car rental: failed to record purchase ' . json_encode( array( 'reference' => $chip_purchase['reference'] ) ) );
+          $errors = array( 'Failed to record purchase' );
+          $chip_purchase = array();
+        } else {
+          $output = '<script type="text/javascript">window.location.replace("'.$chip_purchase['checkout_url'].'");</script>';
+        }
       } else {
         $errors = $chip_purchase;
         $chip_purchase = array();
@@ -396,6 +419,33 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
         $this->reject_callback( 400, 'purchase not recorded for order', array( 'purchase_id' => $payment['id'], 'reference' => $paramOrderCode ), $is_webhook );
       }
 
+      $isPaid = ( isset( $payment['status'] ) && $payment['status'] === 'paid' );
+
+      if ( $isPaid ) {
+        $expected_amount = isset( $stored_purchase->purchase_amount ) ? (int) $stored_purchase->purchase_amount : null;
+        $expected_currency = isset( $stored_purchase->purchase_currency ) ? strtoupper( (string) $stored_purchase->purchase_currency ) : '';
+        $paid_amount = isset( $payment['payment']['amount'] ) ? (int) $payment['payment']['amount'] : null;
+        $paid_currency = isset( $payment['payment']['currency'] ) ? strtoupper( (string) $payment['payment']['currency'] ) : '';
+
+        // Confirm only when the gateway reports the exact amount and currency
+        // the purchase was created for.
+        if ( $expected_amount === null || $expected_amount <= 0 || $paid_amount === null || $paid_amount !== $expected_amount || $expected_currency === '' || $paid_currency !== $expected_currency ) {
+          $this->reject_callback(
+            400,
+            'amount or currency mismatch',
+            array(
+              'purchase_id' => $payment['id'],
+              'reference' => $paramOrderCode,
+              'expected_amount' => $expected_amount,
+              'paid_amount' => $paid_amount,
+              'expected_currency' => $expected_currency,
+              'paid_currency' => $paid_currency,
+            ),
+            $is_webhook
+          );
+        }
+      }
+
       $objOrdersObserver = new \FleetManagement\Models\Order\OrdersObserver($this->conf, $this->lang, $this->settings);
       $objInvoicesObserver = new \FleetManagement\Models\Invoice\InvoicesObserver($this->conf, $this->lang, $this->settings);
       $objOrderNotificationsObserver = new \FleetManagement\Models\Order\OrderNotificationsObserver($this->conf, $this->lang, $this->settings);
@@ -421,7 +471,7 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
 
       $url = $confirmURL;
 
-      if ( $payment['status'] == 'paid' ){
+      if ( $isPaid ){
 
         $action = 'PAYMENT_COMPLETED';
 
@@ -485,16 +535,25 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
       } else {
         $url = $cancelURL;
         $errorMessages['message'] = 'payment not successful';
+        error_log(
+          'CHIP callback payment not successful: ' . json_encode(
+            array(
+              'reference' => $paramOrderCode,
+              'purchase_id' => $payment['id'],
+              'status' => isset( $payment['status'] ) ? $payment['status'] : '',
+            )
+          )
+        );
       }
 
       return array(
-        'authorized' => true,
+        'authorized' => $isPaid,
         'order_code' => $paramOrderCode,
-        'action' => $action,
-        'transaction_id' => $payment['id'],
-        'currency_code' => $payment['payment']['currency'],
+        'action' => $isPaid ? $action : '',
+        'transaction_id' => $isPaid ? $payment['id'] : 0,
+        'currency_code' => $isPaid && isset( $payment['payment']['currency'] ) ? $payment['payment']['currency'] : '',
         'currency_symbol' => $this->payInCurrencySymbol,
-        'amount' => $paramTransactionAmount,
+        'amount' => $isPaid ? $paramTransactionAmount : 0.00,
         'errors' => $errorMessages,
         'debug_messages' => $payment,
         'trusted_output_html' => header('location:' . $url),
