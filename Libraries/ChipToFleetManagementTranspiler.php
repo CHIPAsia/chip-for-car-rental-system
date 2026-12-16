@@ -9,6 +9,7 @@ require_once( 'FleetManagementPaymentInterface.php' );
 if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
   class ChipToFleetManagementTranspiler implements \FleetManagementPaymentInterface {
     const PAYMENT_METHOD                = true;
+    const CHIP_CAR_RENTAL_VERSION       = '1.0.0';
     protected $conf                     = null;
     protected $lang                     = null;
     protected $settings                 = array();
@@ -144,6 +145,7 @@ if( !class_exists( 'ChipToFleetManagementTranspiler' ) ) {
           'timezone' => 'Asia/Kuala_Lumpur',
         ],
         'brand_id' => $this->publicKey,
+        'creator_agent' => 'CarRentalSystem: v' . self::CHIP_CAR_RENTAL_VERSION,
         'reference' => substr( $paramOrderCode, 0, 128 ),
         'success_callback' => $notifyURL,
         'success_redirect' => $notifyURL . '&chip_redirect=true',
